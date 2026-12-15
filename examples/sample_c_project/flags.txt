@@ -1,0 +1,7 @@
+# Fallback compiler flags (one per line; comments and blank lines are ignored)
+-std=c99
+-DBOARD_REV=2
+-DSYSTEM_CLOCK_HZ=72000000UL
+-Iinclude
+-Wall
+-Wextra
