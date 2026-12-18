@@ -8,7 +8,13 @@ import re
 import shlex
 from pathlib import Path
 
-from .elf_inspector import CompileUnitInfo, ElfInspectionReport
+from .elf_inspector import (
+    IAR_OPTIONAL_ARG_PREFIXES,
+    IAR_SOURCE_EXTENSIONS,
+    CompileUnitInfo,
+    ElfInspectionReport,
+    _split_command_tokens,
+)
 
 # Flags that should be stripped because they are linker/codegen/driver-only or
 # break clangd when fed as compilation arguments.
@@ -112,49 +118,23 @@ def load_flags_file(flags_file: str | os.PathLike[str]) -> list[str]:
     return flags
 
 
-def _split_command_tokens(text: str) -> list[str]:
-    """Split a flag string into tokens while tolerating Windows backslash paths.
-
-    Handles Windows-style quoted paths ending with a trailing backslash before
-    the closing quote, e.g. `-I "C:\\Program Files\\inc\\"` (common in IAR .comment).
-    """
-    tokens: list[str] = []
-    buf: list[str] = []
-    in_quote: str | None = None
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_quote is not None:
-            if ch == in_quote:
-                in_quote = None
-            else:
-                buf.append(ch)
-        else:
-            if ch in ('"', "'"):
-                in_quote = ch
-            elif ch.isspace():
-                if buf:
-                    tokens.append("".join(buf))
-                    buf = []
-            else:
-                buf.append(ch)
-        i += 1
-    if buf:
-        tokens.append("".join(buf))
-    return tokens
-
-
-def extract_flags_from_comment_command(cmd_line: str, compiler_family: str) -> list[str]:
-    """Extract and translate compiler flags from a per-file .comment command line (e.g. IAR)."""
+def extract_flags_from_comment_command(
+    cmd_line: str,
+    compiler_family: str,
+    *,
+    raw: bool = False,
+) -> list[str]:
+    """Extract (and optionally translate) compiler flags from a per-file .comment command line."""
     tokens = _split_command_tokens(cmd_line)
     if not tokens:
         return []
+    if raw:
+        return tokens
+    if compiler_family == "iar":
+        return translate_iar_flags(tokens)
     # Drop leading source file path if it doesn't start with '-'
     if not tokens[0].startswith("-"):
         tokens = tokens[1:]
-    if compiler_family == "iar":
-        return translate_iar_flags(tokens)
     if compiler_family in ("ghs", "armcc"):
         return translate_embedded_flags(tokens, compiler_family)
     return tokens
@@ -170,7 +150,15 @@ def translate_iar_flags(flags: list[str]) -> list[str]:
     """Translate IAR iccarm command-line flags to Clang/clangd-compatible flags."""
     iar_drop_exact = {
         "-e",
+        "-r",
         "--debug",
+        "--mfc",
+        "--discard_unused_publics",
+        "--no_discard_unused_publics",
+        "--no_bom",
+        "--utf8_text_in",
+        "--only_stdout",
+        "--no_system_include",
         "--no_clustering",
         "--no_cse",
         "--no_unroll",
@@ -198,6 +186,10 @@ def translate_iar_flags(flags: list[str]) -> list[str]:
     }
     iar_drop_with_arg = {
         "-o",
+        "-f",
+        "--output",
+        "--preprocess",
+        "--predef_macros",
         "--dlib_config",
         "--dependencies",
         "--diag_suppress",
@@ -240,6 +232,13 @@ def translate_iar_flags(flags: list[str]) -> list[str]:
         if tok in iar_drop_with_arg:
             i += 2
             continue
+        if tok.startswith(IAR_OPTIONAL_ARG_PREFIXES):
+            # IAR forms like `--dependencies=ns path/to/file.d` take a separate filename arg.
+            if i + 1 < len(flags) and not flags[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
         if tok in iar_drop_exact:
             i += 1
             continue
@@ -252,6 +251,13 @@ def translate_iar_flags(flags: list[str]) -> list[str]:
             out.append("-mlittle-endian")
         elif tok == "--endian=big":
             out.append("-mbig-endian")
+        elif tok == "--endian" and i + 1 < len(flags):
+            endian = flags[i + 1].strip().lower()
+            if endian == "little":
+                out.append("-mlittle-endian")
+            elif endian == "big":
+                out.append("-mbig-endian")
+            i += 1
         elif tok.startswith("--fpu="):
             fpu = tok.split("=", 1)[1].strip().lower()
             if fpu == "none":
@@ -266,11 +272,21 @@ def translate_iar_flags(flags: list[str]) -> list[str]:
             fpu = flags[i + 1].strip().lower()
             if fpu == "none":
                 out.append("-mfloat-abi=soft")
+            elif "vfpv4_sp" in fpu or "fpv4_sp" in fpu:
+                out.extend(["-mfpu=fpv4-sp-d16", "-mfloat-abi=hard"])
+            elif "fpv5_sp" in fpu:
+                out.extend(["-mfpu=fpv5-sp-d16", "-mfloat-abi=hard"])
+            elif "fpv5_d16" in fpu:
+                out.extend(["-mfpu=fpv5-d16", "-mfloat-abi=hard"])
             i += 1
         elif tok == "--c89":
             out.append("-std=c89")
         elif tok == "--c99":
             out.append("-std=c99")
+        elif tok == "--c11":
+            out.append("-std=c11")
+        elif tok == "--c18":
+            out.append("-std=c17")
         elif tok.startswith("--preinclude="):
             out.extend(["-include", tok.split("=", 1)[1]])
         elif tok == "--preinclude" and i + 1 < len(flags):
@@ -288,14 +304,30 @@ def translate_iar_flags(flags: list[str]) -> list[str]:
             out.append(tok)
         elif any(tok.startswith(p) for p in iar_drop_prefixes):
             pass
+        elif not tok.startswith("-"):
+            # Drop positional source files (single-file or multi-file compilation --mfc)
+            # and any leading compiler executable name.
+            lower = tok.lower()
+            base = posixpath.basename(lower.replace("\\", "/"))
+            if lower.endswith(IAR_SOURCE_EXTENSIONS) or base.endswith(".exe") or base.startswith("icc"):
+                pass
+            elif i == 0:
+                pass
+            else:
+                out.append(tok)
         else:
             out.append(tok)
         i += 1
     return out
 
 
-def extract_flags_from_producer(producer: str, compiler_family: str) -> list[str]:
-    """Extract raw compiler flags from a DW_AT_producer string."""
+def extract_flags_from_producer(
+    producer: str,
+    compiler_family: str,
+    *,
+    raw: bool = False,
+) -> list[str]:
+    """Extract compiler flags from a DW_AT_producer string."""
     if not producer:
         return []
 
@@ -314,7 +346,7 @@ def extract_flags_from_producer(producer: str, compiler_family: str) -> list[str
         return []
 
     raw_flags = tokens[start_idx:]
-    if compiler_family in ("ghs", "armcc"):
+    if not raw and compiler_family in ("ghs", "armcc"):
         return translate_embedded_flags(raw_flags, compiler_family)
     return raw_flags
 
@@ -480,18 +512,36 @@ def merge_cu_flags(
     extra_includes: list[str] | None = None,
     root_dir: str | None = None,
     infer_includes: bool = True,
+    raw: bool = False,
 ) -> list[str]:
-    """Build the final deduplicated, clangd-safe flag list for a compile unit."""
+    """Build the final flag list for a compile unit.
+
+    When raw=True, returns the extracted flags verbatim without vendor translation,
+    clangd sanitization, inferred -I/-D/-std injection, or deduplication.
+    """
     collected: list[str] = []
 
     # 1. Embedded flags from DW_AT_producer or per-file .comment (IAR)
     if cu.producer_has_flags:
-        collected.extend(extract_flags_from_producer(cu.producer, cu.compiler_family))
+        collected.extend(extract_flags_from_producer(cu.producer, cu.compiler_family, raw=raw))
     elif cu.comment_has_flags:
-        collected.extend(extract_flags_from_comment_command(cu.comment_command_line, "iar"))
+        collected.extend(extract_flags_from_comment_command(cu.comment_command_line, "iar", raw=raw))
     elif report.gcc_command_line:
         # 2. Fallback to ELF-wide .GCC.command.line section
         collected.extend(report.gcc_command_line)
+
+    if raw:
+        if fallback_flags:
+            collected.extend(fallback_flags)
+        if extra_std:
+            collected.append(f"-std={extra_std}")
+        if extra_includes:
+            for inc in extra_includes:
+                collected.append(f"-I{inc}")
+        if extra_defines:
+            for d in extra_defines:
+                collected.append(d if d.startswith("-D") else f"-D{d}")
+        return collected
 
     # 3. Macros from .debug_macro / .debug_macinfo (e.g. compiled with -g3 without recorded switches)
     if report.macro_defines and not cu.has_flags:

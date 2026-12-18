@@ -50,12 +50,19 @@ COMPILER_REMOVE_PATTERNS: dict[str, list[str]] = {
     ],
     "iar": [
         "-e",
+        "-r",
         "-O*",
         "--cpu=*",
         "--fpu=*",
         "--endian=*",
         "--c++",
         "--libc++",
+        "--mfc",
+        "--discard_unused_publics",
+        "--dependencies*",
+        "--preprocess*",
+        "--predef_macros*",
+        "--output*",
         "--silent",
         "--no_*",
         "--dlib_config*",
@@ -155,10 +162,11 @@ class GenerateOptions:
     ignore_clang_headers: bool = False
     predef_macros: Path | None = None
     target: str | None = None
-    compiler: str = "clang"
+    compiler: str | None = None
     include_runtime: bool = False
     write_clangd: bool = True
     infer_includes: bool = True
+    raw: bool = False
 
 
 def _normalize_path(path: str) -> str:
@@ -257,6 +265,35 @@ def _is_cross_target(report: ElfInspectionReport, target: str) -> bool:
     return report.machine not in ("EM_X86_64", "EM_386") or "none" in target or "arm" in target
 
 
+def _default_raw_compiler(report: ElfInspectionReport, cu: CompileUnitInfo | None = None) -> str:
+    """Pick a sensible compiler driver name for --raw output based on detected family."""
+    if cu is not None and cu.comment_has_flags and not cu.producer_has_flags:
+        fam = "iar"
+    elif cu is not None and cu.compiler_family != "unknown":
+        fam = cu.compiler_family
+    else:
+        fam = report.compiler_families[0] if report.compiler_families else "unknown"
+    if fam == "iar":
+        return "iccarm"
+    if fam == "gcc":
+        return "arm-none-eabi-gcc" if report.machine in ("EM_ARM", "EM_AARCH64") else "gcc"
+    if fam == "clang":
+        return "clang"
+    if fam == "armclang":
+        return "armclang"
+    if fam == "armcc":
+        return "armcc"
+    if fam == "ghs":
+        if report.machine in ("EM_ARM", "EM_AARCH64"):
+            return "ccarm"
+        if "PPC" in report.machine:
+            return "ccppc"
+        return "cc"
+    if fam == "ti":
+        return "tiarmclang" if any("clang" in c.lower() for c in report.comments) else "armcl"
+    return "cc"
+
+
 def build_compile_commands(
     report: ElfInspectionReport,
     options: GenerateOptions,
@@ -279,9 +316,12 @@ def build_compile_commands(
         if not cu.name:
             continue
         directory, file_path = _resolve_cu_paths(cu, options.root_dir, options.strip_prefix)
-        if file_path in seen_files:
+        file_key = _normalize_path(file_path).lower()
+        if file_key in seen_files:
             continue
-        seen_files.add(file_path)
+        seen_files.add(file_key)
+
+        compiler = options.compiler or (_default_raw_compiler(report, cu) if options.raw else "clang")
 
         flags = merge_cu_flags(
             cu,
@@ -292,7 +332,27 @@ def build_compile_commands(
             extra_includes=options.includes,
             root_dir=root_str,
             infer_includes=options.infer_includes,
+            raw=options.raw,
         )
+
+        if options.raw:
+            arguments = [compiler, *flags]
+            file_norm_lower = _normalize_path(file_path).lower()
+            raw_norm_lower = _normalize_path(cu.full_source_path).lower()
+            has_source_arg = any(
+                _normalize_path(tok).lower() in (file_norm_lower, raw_norm_lower)
+                for tok in flags
+            )
+            if not has_source_arg:
+                arguments.extend(["-c", file_path])
+            entries.append(
+                {
+                    "directory": directory,
+                    "file": file_path,
+                    "arguments": arguments,
+                }
+            )
+            continue
 
         # Remap any -I paths if strip_prefix was provided
         if options.strip_prefix and options.root_dir:
@@ -314,7 +374,7 @@ def build_compile_commands(
         directory = _normalize_path(directory)
         file_path = _normalize_path(file_path)
 
-        arguments: list[str] = [options.compiler]
+        arguments = [compiler]
         if cross and not any(a.startswith("--target") or a == "-target" for a in flags):
             arguments.append(f"--target={target}")
         arguments.extend(flags)
@@ -436,6 +496,25 @@ def build_clangd_config(
         for pat in remove_flags:
             lines.append(f"    - {_yaml_quote(pat)}")
 
+    lines.extend(
+        [
+            "",
+            "Index:",
+            "  Background: Build",
+            "  StandardLibrary: No",
+            "",
+            "Diagnostics:",
+            "  Suppress: [drv_unknown_argument]",
+            "",
+            "InlayHints:",
+            "  Enabled: Yes",
+            "  ParameterNames: Yes",
+            "  DeducedTypes: Yes",
+            "  DefaultArguments: Yes",
+            "  Designators: Yes",
+        ]
+    )
+
     # Ensure standalone .h files are parsed as C (instead of clangd's C++ default)
     c_std = _infer_project_c_std(report, options)
     has_c_units = any(cu.language == "c" for cu in report.user_compile_units) or not report.user_compile_units
@@ -473,7 +552,7 @@ def generate_outputs(
         f.write("\n")
 
     clangd_path: Path | None = None
-    if options.write_clangd:
+    if options.write_clangd and not options.raw:
         clangd_text = build_clangd_config(report, options)
         clangd_path = out_dir / ".clangd"
         with open(clangd_path, "w", encoding="utf-8") as f:

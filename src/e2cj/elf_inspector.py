@@ -261,49 +261,180 @@ def _join_any_os(base: str, rel: str) -> str:
     return posixpath.normpath(posixpath.join(base, rel))
 
 
+IAR_SOURCE_EXTENSIONS = (".c", ".cc", ".cpp", ".cxx", ".cp", ".c++", ".s", ".asm")
+
+IAR_FLAGS_WITH_ARG = {
+    "-o",
+    "-I",
+    "-D",
+    "-U",
+    "-f",
+    "--cpu",
+    "--fpu",
+    "--endian",
+    "--dlib_config",
+    "--preinclude",
+    "--dependencies",
+    "--preprocess",
+    "--predef_macros",
+    "--output",
+    "--diag_suppress",
+    "--diag_remark",
+    "--diag_warning",
+    "--diag_error",
+    "--diag_default",
+    "--lock_regs",
+    "--guard_calls",
+    "--section",
+    "-l",
+    "-lA",
+    "-lB",
+    "-lC",
+    "-lD",
+    "-la",
+    "-lb",
+    "-lc",
+    "-ld",
+}
+
+IAR_OPTIONAL_ARG_PREFIXES = ("--dependencies=", "--preprocess=")
+
+
+def _split_command_tokens(text: str) -> list[str]:
+    """Split a flag string into tokens while tolerating Windows backslash paths.
+
+    Handles Windows-style quoted paths ending with a trailing backslash before
+    the closing quote, e.g. `-I "C:\\Program Files\\inc\\"` (common in IAR .comment).
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            else:
+                buf.append(ch)
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+            elif ch.isspace():
+                if buf:
+                    tokens.append("".join(buf))
+                    buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
 def _norm_path_key(path: str) -> str:
     """Case-folded, slash-normalized path key for matching Windows/POSIX paths."""
-    return path.replace("\\", "/").strip().rstrip("/").lower()
+    norm = path.replace("\\", "/").strip()
+    if not norm:
+        return ""
+    norm = posixpath.normpath(norm).rstrip("/")
+    return norm.lower()
 
 
-def _parse_iar_comment_commands(comments: list[str]) -> dict[str, str]:
-    """Parse per-file IAR C/C++ compiler invocations from the ELF .comment section.
+def _extract_iar_source_paths(cmd: str) -> list[str]:
+    """Extract all source file paths from an IAR .comment command line.
+
+    Supports both single-file invocations and multi-file compilation (--mfc),
+    where multiple source files may appear before, between, or after compiler flags.
+    """
+    tokens = _split_command_tokens(cmd)
+    sources: list[str] = []
+    fallback: str | None = None
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in IAR_FLAGS_WITH_ARG:
+            i += 2
+            continue
+        if tok.startswith(IAR_OPTIONAL_ARG_PREFIXES):
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        lower = tok.lower()
+        base = posixpath.basename(lower.replace("\\", "/"))
+        if lower.endswith(IAR_SOURCE_EXTENSIONS):
+            if tok not in sources:
+                sources.append(tok)
+        elif fallback is None and not base.endswith(".exe") and not base.startswith("icc"):
+            fallback = tok
+        i += 1
+    if not sources and fallback:
+        sources.append(fallback)
+    return sources
+
+
+def _infer_std_from_iar_comment(cmd: str) -> str | None:
+    tokens = _split_command_tokens(cmd)
+    for tok in tokens:
+        if tok == "--c89":
+            return "c89"
+        if tok == "--c99":
+            return "c99"
+        if tok == "--c11":
+            return "c11"
+        if tok == "--c18":
+            return "c17"
+    return None
+
+
+def _parse_iar_comment_entries(comments: list[str]) -> tuple[dict[str, str], list[tuple[list[str], str]]]:
+    """Parse per-object IAR C/C++ compiler invocations from the ELF .comment section.
 
     IAR's ilink linker stores per-object compiler invocations under an
     'Input comments:' marker as triplets:
         <obj_path>:
         IAR ANSI C/C++ Compiler V...
         "<source_file.c>" -D ... -I ... --cpu=... ...
-    Returns a mapping from normalized source path (and basename fallback) to the
-    raw command line string.
+
+    With multi-file compilation (--mfc), a single triplet may list multiple source
+    files in the command line. Every extracted source file is mapped to that raw
+    command line string.
     """
     commands: dict[str, str] = {}
+    invocations: list[tuple[list[str], str]] = []
+    iar_banners = (
+        "IAR ANSI C/C++ Compiler",
+        "IAR C/C++ Compiler",
+        "IAR C Compiler",
+        "IAR C++ Compiler",
+    )
     i = 0
     while i < len(comments):
         entry = comments[i].strip()
-        if entry.startswith("IAR ANSI C/C++ Compiler") or entry.startswith("IAR C/C++ Compiler"):
+        if entry.startswith(iar_banners):
             if i + 1 < len(comments):
                 cmd = comments[i + 1].strip()
                 if cmd:
-                    src = _extract_leading_source_path(cmd)
-                    if src:
-                        commands[_norm_path_key(src)] = cmd
+                    srcs = _extract_iar_source_paths(cmd)
+                    if srcs:
+                        for src in srcs:
+                            commands[_norm_path_key(src)] = cmd
+                        invocations.append((srcs, cmd))
                 i += 2
                 continue
         i += 1
-    return commands
+    return commands, invocations
 
 
-def _extract_leading_source_path(cmd: str) -> str:
-    """Extract the leading source file path from an IAR .comment command line."""
-    cmd = cmd.strip()
-    if not cmd:
-        return ""
-    if cmd.startswith('"'):
-        end = cmd.find('"', 1)
-        if end != -1:
-            return cmd[1:end]
-    return cmd.split(None, 1)[0]
+def _parse_iar_comment_commands(comments: list[str]) -> dict[str, str]:
+    """Return a normalized-source-path -> raw command line map from IAR .comment."""
+    return _parse_iar_comment_entries(comments)[0]
 
 
 def _decode_bytes(val: Any) -> str:
@@ -610,7 +741,13 @@ def inspect_elf(elf_path: str | os.PathLike[str]) -> ElfInspectionReport:
         if sec_comment is not None:
             comments = _parse_null_strings(sec_comment.data())
 
-        iar_comment_cmds = _parse_iar_comment_commands(comments)
+        iar_comment_cmds, iar_invocations = _parse_iar_comment_entries(comments)
+        iar_keys_by_base: dict[str, list[str]] = {}
+        for k in iar_comment_cmds:
+            base = posixpath.basename(k)
+            iar_keys_by_base.setdefault(base, []).append(k)
+        matched_iar_keys: set[str] = set()
+        cmd_template_cu: dict[str, CompileUnitInfo] = {}
 
         gcc_cmd_line: list[str] = []
         sec_gcc_cl = elffile.get_section_by_name(".GCC.command.line")
@@ -685,16 +822,20 @@ def inspect_elf(elf_path: str | os.PathLike[str]) -> ElfInspectionReport:
                     # Match per-file IAR .comment command line if present
                     if iar_comment_cmds and cu_info.full_source_path:
                         key = _norm_path_key(cu_info.full_source_path)
-                        matched_cmd = iar_comment_cmds.get(key)
-                        if not matched_cmd:
+                        matched_key: str | None = key if key in iar_comment_cmds else None
+                        if matched_key is None:
                             base = posixpath.basename(key)
-                            for k, v in iar_comment_cmds.items():
-                                if posixpath.basename(k) == base:
-                                    matched_cmd = v
-                                    break
-                        if matched_cmd:
+                            candidates = iar_keys_by_base.get(base, [])
+                            if len(candidates) == 1:
+                                matched_key = candidates[0]
+                        if matched_key is not None:
+                            matched_cmd = iar_comment_cmds[matched_key]
                             cu_info.comment_command_line = matched_cmd
                             cu_info.comment_has_flags = True
+                            if not cu_info.inferred_std:
+                                cu_info.inferred_std = _infer_std_from_iar_comment(matched_cmd)
+                            matched_iar_keys.add(matched_key)
+                            cmd_template_cu.setdefault(matched_cmd, cu_info)
 
                     report.compile_units.append(cu_info)
                 except Exception as exc:
@@ -709,6 +850,46 @@ def inspect_elf(elf_path: str | os.PathLike[str]) -> ElfInspectionReport:
                             parse_error=str(exc),
                         )
                     )
+
+            # IAR multi-file compilation (--mfc) commonly emits a single DW_TAG_compile_unit
+            # for a whole batch of source files. Synthesize CUs for any remaining source files
+            # listed in an MFC .comment invocation so none are dropped.
+            for srcs, cmd in iar_invocations:
+                tokens = _split_command_tokens(cmd)
+                is_mfc = len(srcs) > 1 or "--mfc" in tokens
+                if not is_mfc:
+                    continue
+                template = cmd_template_cu.get(cmd)
+                cmd_std = _infer_std_from_iar_comment(cmd)
+                for src in srcs:
+                    src_key = _norm_path_key(src)
+                    if src_key in matched_iar_keys:
+                        continue
+                    if _is_runtime_cu(src, "", ""):
+                        continue
+                    lower_src = src.lower()
+                    lang = "c++" if lower_src.endswith((".cc", ".cpp", ".cxx", ".cp", ".c++")) else "c"
+                    inferred_std = cmd_std or (
+                        template.inferred_std
+                        if template is not None and template.language == lang
+                        else None
+                    )
+                    report.compile_units.append(
+                        CompileUnitInfo(
+                            cu_offset=template.cu_offset if template is not None else 0,
+                            dwarf_version=template.dwarf_version if template is not None else 0,
+                            name=src,
+                            comp_dir="",
+                            producer=template.producer if template is not None else "",
+                            language=lang,
+                            inferred_std=inferred_std,
+                            compiler_family="iar",
+                            comment_command_line=cmd,
+                            comment_has_flags=True,
+                            is_runtime=False,
+                        )
+                    )
+                    matched_iar_keys.add(src_key)
         else:
             report.warnings.append("No DWARF debug sections found in ELF file (file may be stripped).")
 

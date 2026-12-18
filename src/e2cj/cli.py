@@ -107,12 +107,16 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         target=args.target,
         compiler=args.compiler,
         include_runtime=args.include_runtime,
-        write_clangd=not args.no_clangd,
+        write_clangd=not args.no_clangd and not args.raw,
         infer_includes=not args.no_infer_includes,
+        raw=args.raw,
     )
 
     cc_path, clangd_path, entries = generate_outputs(report, options)
-    print(f"Wrote {len(entries)} compile unit(s) to {cc_path}")
+    if args.raw:
+        print(f"Wrote {len(entries)} raw compile command(s) to {cc_path}")
+    else:
+        print(f"Wrote {len(entries)} compile unit(s) to {cc_path}")
     if clangd_path is not None:
         print(f"Wrote clangd config to {clangd_path}")
     if not report.has_embedded_flags and not options.flags_file:
@@ -177,10 +181,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compiler predefined macros header (e.g. from `iccarm --predef_macros c_macros.h`); adds -undef and -include to .clangd",
     )
     p_gen.add_argument("--target", help="Override inferred Clang target triple (e.g. arm-none-eabi)")
-    p_gen.add_argument("--compiler", default="clang", help="Compiler name in compile_commands.json (default: clang)")
+    p_gen.add_argument(
+        "--compiler",
+        default=None,
+        help="Compiler name in compile_commands.json (default: clang, or detected driver with --raw)",
+    )
     p_gen.add_argument("--include-runtime", action="store_true", help="Include CRT/stdlib compile units")
     p_gen.add_argument("--no-clangd", action="store_true", help="Do not write .clangd")
     p_gen.add_argument("--no-infer-includes", action="store_true", help="Do not infer -I dirs from .debug_line")
+    p_gen.add_argument(
+        "--raw",
+        action="store_true",
+        help=(
+            "Output raw extracted compiler commands to compile_commands.json without clangd "
+            "translation, filtering, or .clangd generation (some flags such as optimization "
+            "flags may be absent if the compiler did not record them)"
+        ),
+    )
     p_gen.set_defaults(func=_cmd_generate)
 
     return parser

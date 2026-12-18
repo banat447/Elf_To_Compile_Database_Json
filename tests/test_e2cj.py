@@ -10,8 +10,13 @@ from pathlib import Path
 import pytest
 
 from e2cj.cli import main as cli_main
-from e2cj.elf_inspector import inspect_elf
-from e2cj.flag_extractor import load_flags_file, translate_embedded_flags, translate_iar_flags
+from e2cj.elf_inspector import _extract_iar_source_paths, _parse_iar_comment_entries, inspect_elf
+from e2cj.flag_extractor import (
+    extract_flags_from_comment_command,
+    load_flags_file,
+    translate_embedded_flags,
+    translate_iar_flags,
+)
 from e2cj.generator import GenerateOptions, generate_outputs
 
 SAMPLE_DIR = Path(__file__).resolve().parent.parent / "examples" / "sample_c_project"
@@ -458,6 +463,12 @@ def test_arm_and_iar_clangd_stubs_and_predef_macros(tmp_path: Path) -> None:
     assert '"-undef"' in clangd_text
     assert '"-D__no_init="' in clangd_text
     assert '"-D__ramfunc="' in clangd_text
+    assert "Background: Build" in clangd_text
+    assert "StandardLibrary: No" in clangd_text
+    assert "Suppress: [drv_unknown_argument]" in clangd_text
+    assert "InlayHints:" in clangd_text
+    assert "ParameterNames: Yes" in clangd_text
+    assert "Designators: Yes" in clangd_text
     assert r"PathMatch: [.*\.(c|h)$]" in clangd_text
     assert '"-xc"' in clangd_text
 
@@ -471,3 +482,207 @@ def test_arm_and_iar_clangd_stubs_and_predef_macros(tmp_path: Path) -> None:
         combined = res.stdout + "\n" + res.stderr
         assert res.returncode == 0, f"clangd --check failed:\n{combined}"
         assert "All checks completed, 0 errors" in combined, combined
+
+
+def test_iar_mfc_source_extraction_and_translation() -> None:
+    cmd_sources_first = (
+        r'"C:\work\sample\src\main.c" "C:\work\sample\src\hal\gpio.c" '
+        r'-D BOARD_REV=2 -o "C:\work\sample\Debug\Obj\" --mfc --discard_unused_publics '
+        r'--dependencies=ns "C:\work\sample\Debug\Obj\group.d" '
+        r'--preprocess=c "C:\work\sample\Debug\List\group.i" '
+        r'-f "C:\work\sample\opts.xcl" --endian little --cpu=Cortex-M4 --fpu=VFPv4_sp '
+        r'--c99 --dlib_config "C:\iar\DLib_Config_Normal.h" '
+        r'-I "C:\work\sample\include\" -Ohz -r'
+    )
+    assert _extract_iar_source_paths(cmd_sources_first) == [
+        r"C:\work\sample\src\main.c",
+        r"C:\work\sample\src\hal\gpio.c",
+    ]
+
+    translated = extract_flags_from_comment_command(cmd_sources_first, "iar")
+    assert translated == [
+        "-D",
+        "BOARD_REV=2",
+        "-mlittle-endian",
+        "-mcpu=cortex-m4",
+        "-mfpu=fpv4-sp-d16",
+        "-mfloat-abi=hard",
+        "-std=c99",
+        "-I",
+        r"C:\work\sample\include",
+    ]
+
+    # Flags before source files and compiler executable at the front
+    cmd_flags_first = (
+        r'"C:\iar\iccarm.exe" --mfc --discard_unused_publics -D FOO=1 '
+        r'"C:\work\a.c" "C:\work\b.cpp" -I "C:\work\inc"'
+    )
+    assert _extract_iar_source_paths(cmd_flags_first) == [
+        r"C:\work\a.c",
+        r"C:\work\b.cpp",
+    ]
+    assert extract_flags_from_comment_command(cmd_flags_first, "iar") == [
+        "-D",
+        "FOO=1",
+        "-I",
+        r"C:\work\inc",
+    ]
+
+    commands, invocations = _parse_iar_comment_entries(
+        [
+            "IAR ELF Linker V9.50.2/W32 for ARM",
+            "Input comments:",
+            r"C:\work\sample\Debug\Obj\group.o:",
+            "IAR ANSI C/C++ Compiler V9.50.2/W32 for ARM",
+            cmd_sources_first,
+        ]
+    )
+    assert r"c:/work/sample/src/main.c" in commands
+    assert r"c:/work/sample/src/hal/gpio.c" in commands
+    assert len(invocations) == 1
+    assert len(invocations[0][0]) == 2
+
+
+def test_iar_mfc_single_cu_elf_expands_all_sources_and_raw_mode(tmp_path: Path) -> None:
+    if shutil.which("arm-none-eabi-gcc") is None or shutil.which("arm-none-eabi-objcopy") is None:
+        pytest.skip("arm-none-eabi toolchain not installed")
+
+    # Build a single-CU ARM ELF (simulating IAR --mfc collapsing multiple files into 1 DW_TAG_compile_unit)
+    base_elf = tmp_path / "single_cu.elf"
+    subprocess.run(
+        [
+            "arm-none-eabi-gcc",
+            "-mcpu=cortex-m4",
+            "-mthumb",
+            "-std=c99",
+            "-g",
+            "-gno-record-gcc-switches",
+            "-DBOARD_REV=2",
+            "-DSYSTEM_CLOCK_HZ=72000000UL",
+            f"-I{SAMPLE_DIR / 'include'}",
+            "-c",
+            str(SAMPLE_DIR / "src" / "main.c"),
+            "-o",
+            str(base_elf),
+        ],
+        check=True,
+    )
+
+    mfc_cmd = (
+        rb'"C:\work\sample\src\main.c" "C:\work\sample\src\hal\gpio.c" '
+        rb'-D BOARD_REV=2 -D SYSTEM_CLOCK_HZ=72000000UL '
+        rb'-o "C:\work\sample\Debug\Obj\" --mfc --discard_unused_publics '
+        rb'--dependencies=ns "C:\work\sample\Debug\Obj\group.d" '
+        rb'--debug --endian=little --cpu=Cortex-M4 -e --fpu=None --c99 '
+        rb'--dlib_config "C:\iar\DLib_Config_Normal.h" '
+        rb'-I "C:\work\sample\include\" -Ohz'
+    )
+    comment_bin = tmp_path / "iar_mfc_comment.bin"
+    rtmodel_bin = tmp_path / "iar_rtmodel.bin"
+    comment_bin.write_bytes(
+        b"\x00".join(
+            [
+                b"IAR ELF Linker V9.50.2/W32 for ARM",
+                b"Input comments:",
+                rb"C:\work\sample\Debug\Obj\group.o:",
+                b"IAR ANSI C/C++ Compiler V9.50.2/W32 for ARM",
+                mfc_cmd,
+            ]
+        )
+        + b"\x00"
+    )
+    rtmodel_bin.write_bytes(b"__SystemLibrary\x00DLib\x00")
+
+    mfc_elf = tmp_path / "iar_mfc.elf"
+    subprocess.run(
+        [
+            "arm-none-eabi-objcopy",
+            "--remove-section",
+            ".comment",
+            "--add-section",
+            f".comment={comment_bin}",
+            "--add-section",
+            f".iar.rtmodel={rtmodel_bin}",
+            str(base_elf),
+            str(mfc_elf),
+        ],
+        check=True,
+    )
+
+    report = inspect_elf(mfc_elf)
+    assert report.has_embedded_flags is True
+    assert ".comment (IAR)" in report.flag_sources
+    # Both main.c (from DWARF CU) and gpio.c (synthesized from MFC .comment) must be present
+    assert len(report.user_compile_units) == 2
+    cu_names = {Path(cu.full_source_path.replace("\\", "/")).name for cu in report.user_compile_units}
+    assert cu_names == {"main.c", "gpio.c"}
+
+    # Normal (clangd) mode strips --mfc, --discard_unused_publics, --dependencies=ns arg, and extra .c files
+    out_clangd = tmp_path / "out_clangd"
+    cc_path, clangd_path, entries = generate_outputs(
+        report,
+        GenerateOptions(output_dir=out_clangd, ignore_clang_headers=True),
+    )
+    assert cc_path.exists()
+    assert clangd_path is not None and clangd_path.exists()
+    clangd_text = clangd_path.read_text(encoding="utf-8")
+    assert '"--mfc"' in clangd_text
+    assert '"--discard_unused_publics"' in clangd_text
+    assert len(entries) == 2
+    for entry in entries:
+        args = entry["arguments"]
+        assert "--mfc" not in args
+        assert "--discard_unused_publics" not in args
+        assert not any("group.d" in a for a in args)
+        assert not any("gpio.c" in a and entry["file"].endswith("main.c") for a in args)
+        assert not any("main.c" in a and entry["file"].endswith("gpio.c") for a in args)
+        assert "-mcpu=cortex-m4" in args
+        assert "-std=c99" in args
+
+    # --raw mode keeps raw IAR flags verbatim, defaults compiler to iccarm, and skips .clangd
+    out_raw = tmp_path / "out_raw"
+    rc = cli_main(["generate", str(mfc_elf), "--raw", "-o", str(out_raw)])
+    assert rc == 0
+    raw_cc = out_raw / "compile_commands.json"
+    assert raw_cc.exists()
+    assert not (out_raw / ".clangd").exists()
+    raw_entries = json.loads(raw_cc.read_text(encoding="utf-8"))
+    assert len(raw_entries) == 2
+    for entry in raw_entries:
+        args = entry["arguments"]
+        assert args[0] == "iccarm"
+        assert "--mfc" in args
+        assert "--discard_unused_publics" in args
+        assert "-Ohz" in args
+        assert "--dlib_config" in args
+        assert "--cpu=Cortex-M4" in args
+        assert "--target=arm-none-eabi" not in args
+
+
+def test_generate_raw_clang_producer(tmp_path: Path) -> None:
+    elf = _require_sample("clang_with_flags.elf")
+    out_raw = tmp_path / "clang_raw"
+    rc = cli_main(["generate", str(elf), "--raw", "-o", str(out_raw)])
+    assert rc == 0
+    assert (out_raw / "compile_commands.json").exists()
+    assert not (out_raw / ".clangd").exists()
+    entries = json.loads((out_raw / "compile_commands.json").read_text(encoding="utf-8"))
+    assert len(entries) == 2
+    for entry in entries:
+        args = entry["arguments"]
+        assert args[0] == "clang"
+        assert "-g" in args
+        assert "-grecord-command-line" in args
+
+
+def test_iar_duplicate_basename_does_not_mismatch(tmp_path: Path) -> None:
+    commands, _ = _parse_iar_comment_entries(
+        [
+            "IAR ANSI C/C++ Compiler V9.50.2/W32 for ARM",
+            r'"C:\work\drv_a\config.c" -D DRV=A',
+            "IAR ANSI C/C++ Compiler V9.50.2/W32 for ARM",
+            r'"C:\work\drv_b\config.c" -D DRV=B',
+        ]
+    )
+    assert commands[r"c:/work/drv_a/config.c"] == r'"C:\work\drv_a\config.c" -D DRV=A'
+    assert commands[r"c:/work/drv_b/config.c"] == r'"C:\work\drv_b\config.c" -D DRV=B'
